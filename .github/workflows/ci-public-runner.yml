@@ -1,0 +1,108 @@
+# TEMPLATE → PUBLISHED copy lives in the PUBLIC runner repo as
+# .github/workflows/ci-public-runner.yml (created under the founder's
+# "Proceed with option E" directive, 2026-12-02; canonical: ADR-016).
+#
+# Secrets are added by the FOUNDER as Actions secrets in the public repo
+# (values never in this file, never in git, never in logs):
+#   CI_CHECKOUT_TOKEN  — contents:read on garyagentsg/opencode-config only
+#   CI_STATUS_TOKEN    — commit-status write on garyagentsg/opencode-config only
+#
+# Triggers: workflow_dispatch ONLY until both secrets exist. After the tokens
+# are added and a manual dispatch is green, the schedule + repository_dispatch
+# blocks are enabled (rollout step 3) — never pull_request(_target).
+
+name: CI (public runner → opencode-config)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "private repo ref to test (sha or branch)"
+        required: false
+        default: "main"
+  # ENABLED ONLY AFTER the two secrets exist and a manual dispatch is green:
+  # schedule:
+  #   - cron: "*/30 * * * *"
+  # repository_dispatch:
+  #   types: [opencode-config-ci]
+
+permissions:
+  contents: read
+  statuses: write
+
+concurrency:
+  group: ci-public-runner-${{ github.event.inputs.ref || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # runtime fetch of the PRIVATE monorepo — never committed anywhere
+      - name: Checkout private monorepo (runtime fetch; never published)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # tag ref resolved 2026-12-02  # pinned: tag ref resolved via API 2026-12-02
+        with:
+          repository: garyagentsg/opencode-config
+          ref: ${{ github.event.inputs.ref || 'main' }}
+          token: ${{ secrets.CI_CHECKOUT_TOKEN }}
+          persist-credentials: false
+
+      - name: Toolchain (yamllint + pytest, standard runners only)
+        run: |
+          python3 -m pip install --user --quiet yamllint pytest
+
+      - name: Resolve the private commit under test (for the report job)
+        id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Run monorepo gates via the entrypoint (generic path by design)
+        run: bash scripts/ci/public-runner.sh
+
+      - name: Upload result for the report job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # tag ref resolved 2026-12-02  # pinned: tag ref resolved via API 2026-12-02
+        with:
+          name: ci-result
+          path: ci-result.txt
+          if-no-files-found: error
+
+  report:
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download result
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # tag ref resolved 2026-12-02  # pinned: tag ref resolved via API 2026-12-02
+        with:
+          name: ci-result
+
+      - name: Post commit status on the PRIVATE commit (separate secret)
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # tag ref resolved 2026-12-02  # pinned: tag ref resolved via API 2026-12-02
+        with:
+          github-token: ${{ secrets.CI_STATUS_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const target = "${{ github.event.inputs.ref || 'main' }}";
+            let body = 'result=pending';
+            try { body = fs.readFileSync('ci-result.txt', 'utf8'); } catch (e) {}
+            const ok = body.startsWith('result=success');
+            const needs = "${{ needs.test.result }}";
+            const state = (ok && needs === 'success') ? 'success' : 'failure';
+            // resolve the private SHA for the ref (works for branch or sha input)
+            const r = await github.rest.repos.getCommit({
+              owner: 'garyagentsg', repo: 'opencode-config', ref: target,
+            });
+            const sha = r.data.sha;
+            const contexts = [
+              'CI (opencode-config)',
+              'database-gates',
+              'Issue Agent Gate — PR must link Issue, benchmark + beneficiary verify',
+            ];
+            for (const context of contexts) {
+              await github.rest.repos.createCommitStatus({
+                owner: 'garyagentsg', repo: 'opencode-config', sha, state,
+                context,
+                description: ok ? 'public runner (free)' : (body.split('\n').find(l => l.startsWith('FAIL')) || 'failed').slice(0, 120),
+                target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              });
+            }
+            core.info(`posted ${state} to ${sha} for ${contexts.length} contexts`);
