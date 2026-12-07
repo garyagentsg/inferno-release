@@ -1,17 +1,33 @@
-# TEMPLATE → PUBLISHED copy lives in the PUBLIC runner repo as
-# .github/workflows/ci-public-runner.yml (created under the founder's
-# "Proceed with option E" directive, 2026-12-02; canonical: ADR-016).
+# SOURCE-OF-RECORD TEMPLATE — public runner, private source
+# PUBLISHED AS: .github/workflows/ci-public-runner.yml in the public runner repo
+# (published only after the founder merges this file AND gives sync authorization
+#  naming it — never before).
+# SOP: docs/sop/public-runner-private-source.md · ADR-016 / ADR-017 · lint: scripts/ci/lint_public_workflow.py
 #
-# Secrets are added by the FOUNDER as Actions secrets in the public repo
-# (values never in this file, never in git, never in logs):
-#   CI_CHECKOUT_TOKEN  — contents:read on garyagentsg/opencode-config only
-#   CI_STATUS_TOKEN    — commit-status write on garyagentsg/opencode-config only
+# PARAMETERS (edit these literals when migrating; keep them in sync with reality):
+#   ENVIRONMENT_NAME : must equal the created environment name EXACTLY (case-sensitive).
+#                      A mismatched name makes GitHub auto-create a NEW, unprotected
+#                      environment — a silent gate loss. Current value matches the
+#                      environment created by the founder on 2026-12-06: "CI".
+#   PRIVATE_REPO     : the private monorepo fetched at run time (never published).
+#   CHECK_SET        : which checks scripts/ci/public-runner.sh runs, and therefore
+#                      WHICH CONTEXTS GET POSTED. The entrypoint declares
+#                      "contexts=..." in ci-result.txt; the report job posts exactly
+#                      those (validated against ALLOWED_CONTEXTS) and nothing else.
+#                      This is deliberate: posting a context whose checks never ran
+#                      would be a fabricated required check (SOP §9; tracker
+#                      "Do not break" #2). Never hardcode contexts here.
 #
-# Triggers: workflow_dispatch ONLY until both secrets exist. After the tokens
-# are added and a manual dispatch is green, the schedule + repository_dispatch
-# blocks are enabled (rollout step 3) — never pull_request(_target).
+# BEFORE THIS FILE IS PUSHED TO THE PUBLIC REPO the founder must:
+#   1. review/merge this file in a needs-human-review PR, and
+#   2. give explicit sync authorization naming this file.
+# Until both, this stays dispatch-only in the private repo and is NOT published.
+#
+# Triggers: workflow_dispatch ONLY. schedule / repository_dispatch / pull_request /
+# pull_request_target / workflow_run require a separate founder-approved change
+# (a needs-human-review PR), never an edit made in passing.
 
-name: CI (public runner → opencode-config)
+name: CI (public runner → private monorepo)
 
 on:
   workflow_dispatch:
@@ -20,12 +36,8 @@ on:
         description: "private repo ref to test (sha or branch)"
         required: false
         default: "main"
-  # ENABLED ONLY AFTER the two secrets exist and a manual dispatch is green:
-  # schedule:
-  #   - cron: "*/30 * * * *"
-  # repository_dispatch:
-  #   types: [opencode-config-ci]
 
+# Least privilege: read the source, write statuses. Nothing else.
 permissions:
   contents: read
   statuses: write
@@ -34,17 +46,26 @@ concurrency:
   group: ci-public-runner-${{ github.event.inputs.ref || github.sha }}
   cancel-in-progress: true
 
+env:
+  ENVIRONMENT_NAME: "CI"          # PARAMETER — must match the environment exactly
+  PRIVATE_REPO: "garyagentsg/opencode-config"   # PARAMETER — private source
+  CHECK_SET: "ci-opencode-config" # PARAMETER — pilot #1; selects checks + contexts
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # MANDATORY gate: secrets live in this environment only; a required reviewer
+    # and a deployment-branch restriction to main are configured on it.
+    environment: CI
     steps:
-      # runtime fetch of the PRIVATE monorepo — never committed anywhere
+      # Runtime fetch of the private monorepo — nothing here is ever committed.
       - name: Checkout private monorepo (runtime fetch; never published)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # tag ref resolved 2026-12-02  # pinned: tag ref resolved via API 2026-12-02
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # tag ref resolved 2026-12-02
         with:
           repository: garyagentsg/opencode-config
           ref: ${{ github.event.inputs.ref || 'main' }}
-          token: ${{ secrets.CI_CHECKOUT_TOKEN }}
+          token: ${{ secrets.CI_CHECKOUT_TOKEN }}   # contents:read, single repo
           persist-credentials: false
 
       - name: Toolchain (yamllint + pytest, standard runners only)
@@ -55,11 +76,14 @@ jobs:
         id: sha
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+      # Checks must be deterministic and offline: no secrets read, no provider
+      # calls, no set -x, no env dumps, no echo of any variable.
       - name: Run monorepo gates via the entrypoint (generic path by design)
         run: bash scripts/ci/public-runner.sh
 
-      - name: Upload result for the report job
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # tag ref resolved 2026-12-02  # pinned: tag ref resolved via API 2026-12-02
+      # Result file only — never upload source, build outputs or packages.
+      - name: Upload machine result for the report job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # tag ref resolved 2026-12-02
         with:
           name: ci-result
           path: ci-result.txt
@@ -69,40 +93,61 @@ jobs:
     needs: test
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Same gate for the status token — no run posts statuses unreviewed.
+    environment: CI
     steps:
       - name: Download result
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # tag ref resolved 2026-12-02  # pinned: tag ref resolved via API 2026-12-02
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # tag ref resolved 2026-12-02
         with:
           name: ci-result
 
-      - name: Post commit status on the PRIVATE commit (separate secret)
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # tag ref resolved 2026-12-02  # pinned: tag ref resolved via API 2026-12-02
+      # Least-privilege token reaches only this step; it can post statuses and
+      # nothing else. The script prints state lines only — never secrets.
+      - name: Post commit status on the private commit (status token only)
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # tag ref resolved 2026-12-02
         with:
           github-token: ${{ secrets.CI_STATUS_TOKEN }}
           script: |
             const fs = require('fs');
             const target = "${{ github.event.inputs.ref || 'main' }}";
+            const targetUrl = "${{ github.serverUrl }}/${{ github.repository }}/actions/runs/${{ github.runId }}";
             let body = 'result=pending';
             try { body = fs.readFileSync('ci-result.txt', 'utf8'); } catch (e) {}
-            const ok = body.startsWith('result=success');
+            const line = (p) => (body.split('\n').find(l => l.startsWith(p + '=')) || '');
+            const ok = line('result') === 'result=success';
             const needs = "${{ needs.test.result }}";
             const state = (ok && needs === 'success') ? 'success' : 'failure';
-            // resolve the private SHA for the ref (works for branch or sha input)
-            const r = await github.rest.repos.getCommit({
-              owner: 'garyagentsg', repo: 'opencode-config', ref: target,
-            });
-            const sha = r.data.sha;
-            const contexts = [
+
+            // Contexts come from the check set, never from this file.
+            const ALLOWED_CONTEXTS = [
               'CI (opencode-config)',
               'database-gates',
               'Issue Agent Gate — PR must link Issue, benchmark + beneficiary verify',
             ];
-            for (const context of contexts) {
+            const declared = line('contexts').slice('contexts='.length).split(',')
+              .map(s => s.trim()).filter(s => s.length > 0);
+            const unknown = declared.filter(c => !ALLOWED_CONTEXTS.includes(c));
+            if (unknown.length) {
+              core.setFailed(`undeclared context(s) not in allowlist: ${unknown.join(', ')}`);
+              return;
+            }
+            if (declared.length === 0) {
+              core.setFailed('check set declared no contexts — refusing to post anything');
+              return;
+            }
+
+            const r = await github.rest.repos.getCommit({
+              owner: 'garyagentsg', repo: 'opencode-config', ref: target,
+            });
+            const sha = r.data.sha;
+            for (const context of declared) {
               await github.rest.repos.createCommitStatus({
                 owner: 'garyagentsg', repo: 'opencode-config', sha, state,
                 context,
-                description: ok ? 'public runner (free)' : (body.split('\n').find(l => l.startsWith('FAIL')) || 'failed').slice(0, 120),
-                target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+                description: ok ? `public runner (free) · ${line('check_set').slice('check_set='.length)}`
+                  : (body.split('\n').find(l => l.startsWith('FAIL')) || 'failed').slice(0, 120),
+                target_url: targetUrl,
               });
             }
-            core.info(`posted ${state} to ${sha} for ${contexts.length} contexts`);
+            core.info(`posted ${state} to ${sha} for ${declared.length} context(s): ${declared.join(' | ')}`);
