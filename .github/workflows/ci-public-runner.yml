@@ -10,13 +10,18 @@
 #                      environment — a silent gate loss. Current value matches the
 #                      environment created by the founder on 2026-12-06: "CI".
 #   PRIVATE_REPO     : the private monorepo fetched at run time (never published).
-#   CHECK_SET        : which checks scripts/ci/public-runner.sh runs, and therefore
-#                      WHICH CONTEXTS GET POSTED. The entrypoint declares
-#                      "contexts=..." in ci-result.txt; the report job posts exactly
-#                      those (validated against ALLOWED_CONTEXTS) and nothing else.
-#                      This is deliberate: posting a context whose checks never ran
-#                      would be a fabricated required check (SOP §9; tracker
-#                      "Do not break" #2). Never hardcode contexts here.
+#   CHECK_SET        : which checks scripts/ci/public-runner.sh runs. The entrypoint
+#                      declares "check_set=..." and "contexts=..." in ci-result.txt.
+#   CONTEXT_MAP       : THE TRUST ANCHOR. Per-check-set list of the contexts that
+#                      check set is allowed to post, sourced from
+#                      docs/sop/workflow-migration-tracker.yaml (contexts:).
+#                      The report job posts only
+#                          (declared by the run) ∩ (map[workflow CHECK_SET])
+#                      and FAILS CLOSED on any mismatch. ci-result.txt is produced
+#                      by the job that executes private source, so it is never
+#                      trusted on its own. Format: `set=v1|v2;set2=` (';' between
+#                      entries, '|' between multiple contexts, empty = may post
+#                      nothing). Never hardcode a context in the script below.
 #
 # BEFORE THIS FILE IS PUSHED TO THE PUBLIC REPO the founder must:
 #   1. review/merge this file in a needs-human-review PR, and
@@ -50,6 +55,10 @@ env:
   ENVIRONMENT_NAME: "CI"          # PARAMETER — must match the environment exactly
   PRIVATE_REPO: "garyagentsg/opencode-config"   # PARAMETER — private source
   CHECK_SET: "ci-opencode-config" # PARAMETER — pilot #1; selects checks + contexts
+  # PARAMETER — trust anchor (see header). Keyed by CHECK_SET; value = contexts
+  # that set may post. Sourced from the tracker's `contexts:` column.
+  # `generic` is deliberately empty: those suites satisfy no required check.
+  CONTEXT_MAP: "ci-opencode-config=CI (opencode-config);generic=;issue-agent-gate=Issue Agent Gate — PR must link Issue, benchmark + beneficiary verify"
 
 jobs:
   test:
@@ -60,11 +69,16 @@ jobs:
     environment: CI
     steps:
       # Runtime fetch of the private monorepo — nothing here is ever committed.
+      # fetch-depth: 0 is REQUIRED, not a style choice: the entrypoint resolves
+      # merge-base against origin/main to scope changed files, and a shallow
+      # checkout of a true SHA has no merge-base at all (finding A — that dispatch
+      # failed outright). Mirrors .github/workflows/ci-opencode-config.yml.
       - name: Checkout private monorepo (runtime fetch; never published)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # tag ref resolved 2026-12-02
         with:
           repository: garyagentsg/opencode-config
           ref: ${{ github.event.inputs.ref || 'main' }}
+          fetch-depth: 0
           token: ${{ secrets.CI_CHECKOUT_TOKEN }}   # contents:read, single repo
           persist-credentials: false
 
@@ -82,12 +96,14 @@ jobs:
         run: bash scripts/ci/public-runner.sh
 
       # Result file only — never upload source, build outputs or packages.
+      # Bounded retention (finding D): the machine result is short-lived.
       - name: Upload machine result for the report job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # tag ref resolved 2026-12-02
         with:
           name: ci-result
           path: ci-result.txt
           if-no-files-found: error
+          retention-days: 3
 
   report:
     needs: test
@@ -102,8 +118,15 @@ jobs:
         with:
           name: ci-result
 
-      # Least-privilege token reaches only this step; it can post statuses and
-      # nothing else. The script prints state lines only — never secrets.
+      # The report job deliberately does NOT check out the private source: it
+      # consumes only the machine result artifact, and it references only
+      # CI_STATUS_TOKEN. ci-result.txt was written by the job that DID execute
+      # private source, so it is treated as UNTRUSTED input and cross-checked
+      # against this workflow's own CONTEXT_MAP before anything is posted.
+      # (Scoping this job to its own environment containing only the status token
+      #  would need a second PROTECTED environment created by the founder — the
+      #  agent must not create one: a matching-but-unprotected auto-created
+      #  environment is a silent gate loss, SOP §4.)
       - name: Post commit status on the private commit (status token only)
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # tag ref resolved 2026-12-02
         with:
@@ -111,43 +134,76 @@ jobs:
           script: |
             const fs = require('fs');
             const target = "${{ github.event.inputs.ref || 'main' }}";
-            const targetUrl = "${{ github.serverUrl }}/${{ github.repository }}/actions/runs/${{ github.runId }}";
-            let body = 'result=pending';
+            const targetUrl = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}";
+            const needs = "${{ needs.test.result }}";
+
+            // ── trusted: this workflow's own env (CHECK_SET + CONTEXT_MAP) ──
+            const wfSet = (process.env.CHECK_SET || '').trim();
+            const map = {};
+            for (const entry of (process.env.CONTEXT_MAP || '').split(';')) {
+              const i = entry.indexOf('=');
+              if (i < 1) continue;
+              map[entry.slice(0, i).trim()] = entry.slice(i + 1)
+                .split('|').map(s => s.trim()).filter(Boolean);
+            }
+
+            // ── untrusted: written by the source-executing job ──
+            let body = '';
             try { body = fs.readFileSync('ci-result.txt', 'utf8'); } catch (e) {}
             const line = (p) => (body.split('\n').find(l => l.startsWith(p + '=')) || '');
-            const ok = line('result') === 'result=success';
-            const needs = "${{ needs.test.result }}";
-            const state = (ok && needs === 'success') ? 'success' : 'failure';
+            const val = (p) => line(p).slice(p.length + 1).trim();
+            if (!line('result')) { core.setFailed('missing ci-result.txt / result= line'); return; }
 
-            // Contexts come from the check set, never from this file.
-            const ALLOWED_CONTEXTS = [
-              'CI (opencode-config)',
-              'database-gates',
-              'Issue Agent Gate — PR must link Issue, benchmark + beneficiary verify',
-            ];
-            const declared = line('contexts').slice('contexts='.length).split(',')
-              .map(s => s.trim()).filter(s => s.length > 0);
-            const unknown = declared.filter(c => !ALLOWED_CONTEXTS.includes(c));
-            if (unknown.length) {
-              core.setFailed(`undeclared context(s) not in allowlist: ${unknown.join(', ')}`);
+            // 1. the run must have executed the check set this workflow configured
+            if (val('check_set') !== wfSet) {
+              core.setFailed(`check_set mismatch: workflow='${wfSet}' result='${val('check_set')}'`);
+              return;
+            }
+            // 2. the check set must have a non-empty permitted set in the map
+            const permitted = map[wfSet] || [];
+            if (permitted.length === 0) {
+              core.setFailed(`check set '${wfSet}' permits no contexts in CONTEXT_MAP — refusing to post`);
+              return;
+            }
+            // 3. declared contexts must all be permitted (intersection, fail-closed)
+            const declared = val('contexts').split(',').map(s => s.trim()).filter(Boolean);
+            const overreach = declared.filter(c => !permitted.includes(c));
+            if (overreach.length) {
+              core.setFailed(`declared outside CONTEXT_MAP[${wfSet}]: ${overreach.join(' | ')}`);
+              return;
+            }
+            // Zero-diff: nothing was validated, so post NO status. This check
+            // sits AFTER the trusted check_set/CONTEXT_MAP verification on
+            // purpose, so a tampered ci-result.txt cannot suppress a status.
+            if (val('result') === 'no_changes') {
+              core.info('no relevant changes — no context posted (nothing was validated)');
               return;
             }
             if (declared.length === 0) {
-              core.setFailed('check set declared no contexts — refusing to post anything');
+              core.setFailed('run declared no contexts — refusing to post');
               return;
             }
+            // 4. status comes from per-check RESULTS, never from the exit code
+            //    (the entrypoint contract is "exit 0 always")
+            const ok = val('result') === 'success';
+            const state = (ok && needs === 'success') ? 'success' : 'failure';
 
             const r = await github.rest.repos.getCommit({
               owner: 'garyagentsg', repo: 'opencode-config', ref: target,
             });
             const sha = r.data.sha;
+            const changes = val('changes');
+            const scopeNote = changes === ''
+              ? 'scope unknown'
+              : (changes === '0' ? 'no changes — NOT validated' : `${changes} file(s) validated`);
             for (const context of declared) {
               await github.rest.repos.createCommitStatus({
                 owner: 'garyagentsg', repo: 'opencode-config', sha, state,
                 context,
-                description: ok ? `public runner (free) · ${line('check_set').slice('check_set='.length)}`
-                  : (body.split('\n').find(l => l.startsWith('FAIL')) || 'failed').slice(0, 120),
+                description: ok
+                  ? `public runner (free) · ${wfSet} · ${scopeNote}`.slice(0, 140)
+                  : (body.split('\n').find(l => l.startsWith('FAIL')) || 'failed').slice(0, 140),
                 target_url: targetUrl,
               });
             }
-            core.info(`posted ${state} to ${sha} for ${declared.length} context(s): ${declared.join(' | ')}`);
+            core.info(`posted ${state} to ${sha} for ${declared.length} context(s): ${declared.join(' | ')} (${scopeNote})`);
