@@ -69,18 +69,35 @@ jobs:
     environment: CI
     steps:
       # Runtime fetch of the private monorepo — nothing here is ever committed.
-      # fetch-depth: 0 is REQUIRED, not a style choice: the entrypoint resolves
-      # merge-base against origin/main to scope changed files, and a shallow
-      # checkout of a true SHA has no merge-base at all (finding A — that dispatch
-      # failed outright). Mirrors .github/workflows/ci-opencode-config.yml.
+      # NEVER fetch all refs: `fetch-depth: 0` enumerated every private branch
+      # (including session IDs) into this PUBLIC run log (2026-12-09). Each
+      # checkout below fetches exactly ONE ref at a bounded depth; the base ref
+      # is imported locally so merge-base scoping still works.
       - name: Checkout private monorepo (runtime fetch; never published)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # tag ref resolved 2026-12-02
         with:
           repository: garyagentsg/opencode-config
           ref: ${{ github.event.inputs.ref || 'main' }}
-          fetch-depth: 0
+          fetch-depth: 1000
           token: ${{ secrets.CI_CHECKOUT_TOKEN }}   # contents:read, single repo
           persist-credentials: false
+
+      # Single-ref checkout of the base branch (main) only. This is a checkout
+      # action, so the token stays in its least-privilege `with:` block.
+      - name: Checkout base ref only (single ref)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # tag ref resolved 2026-12-02
+        with:
+          repository: garyagentsg/opencode-config
+          ref: main
+          fetch-depth: 1000
+          token: ${{ secrets.CI_CHECKOUT_TOKEN }}   # contents:read, single repo
+          persist-credentials: false
+          path: .ci-base
+
+      # Local import of the base commit — no network, no token, no ref
+      # enumeration. The entrypoint's `git merge-base HEAD origin/main` resolves.
+      - name: Import base ref locally (no network, no token)
+        run: git fetch --no-tags .ci-base HEAD:refs/remotes/origin/main
 
       - name: Toolchain (yamllint + pytest, standard runners only)
         run: |
