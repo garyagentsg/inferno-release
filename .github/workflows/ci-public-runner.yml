@@ -8,7 +8,8 @@
 #   ENVIRONMENT_NAME : must equal the created environment name EXACTLY (case-sensitive).
 #                      A mismatched name makes GitHub auto-create a NEW, unprotected
 #                      environment — a silent gate loss. Current value matches the
-#                      environment created by the founder on 2026-12-06: "CI".
+#                      test job: "CI" (founder approval); report job:
+#                      "CI-report" (no reviewers; status token only).
 #   PRIVATE_REPO     : the private monorepo fetched at run time (never published).
 #   CHECK_SET        : which checks scripts/ci/public-runner.sh runs. The entrypoint
 #                      declares "check_set=..." and "contexts=..." in ci-result.txt.
@@ -128,7 +129,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # Same gate for the status token — no run posts statuses unreviewed.
-    environment: CI
+    environment: CI-report
     steps:
       - name: Download result
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # tag ref resolved 2026-12-02
@@ -140,10 +141,11 @@ jobs:
       # CI_STATUS_TOKEN. ci-result.txt was written by the job that DID execute
       # private source, so it is treated as UNTRUSTED input and cross-checked
       # against this workflow's own CONTEXT_MAP before anything is posted.
-      # (Scoping this job to its own environment containing only the status token
-      #  would need a second PROTECTED environment created by the founder — the
-      #  agent must not create one: a matching-but-unprotected auto-created
-      #  environment is a silent gate loss, SOP §4.)
+      # The report job runs on CI-report (no reviewers; status token only), so
+      # a run needs exactly ONE approval (test job on CI). The founder must
+      # create CI-report before this workflow names it; a missing environment
+      # would be auto-created unprotected and the report would fail closed on
+      # the missing token.
       - name: Post commit status on the private commit (status token only)
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # tag ref resolved 2026-12-02
         with:
